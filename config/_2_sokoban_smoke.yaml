@@ -1,0 +1,42 @@
+# Smoke-test config overrides for TSR trajectory capture.
+#
+# Apply as overrides to RAGEN-2's _2_sokoban.yaml / base.yaml stack:
+#
+#   python -m ragen.trainer.main_ppo \
+#       --config-name=_2_sokoban \
+#       trainer.trajectory_capture.enabled=true \
+#       trainer.trajectory_capture.run_id=smoke_001_baseline \
+#       trainer.trajectory_capture.cadence=10
+#
+# Or paste the block below into a smoke-specific YAML overlay
+# (e.g. config/_2_sokoban_smoke.yaml) and select it via --config-name.
+
+trainer:
+  trajectory_capture:
+    # Master switch. Default off so non-smoke runs are unaffected.
+    enabled: true
+
+    # Run identifier. Used as the subdir under output_dir/runs/<run_id>/.
+    # Defaults to trainer.experiment_name when null.
+    run_id: smoke_001_baseline
+
+    # Where to write captured JSONL. Defaults to trainer.default_local_dir
+    # when null. The final layout is:
+    #   <output_dir>/runs/<run_id>/trajectories/step_<NNNNNN>.jsonl
+    output_dir: null
+
+    # Capture every N training steps. Locked at 10 for the smoke run; see
+    # plan_smoke_4090.md §"Decisions to lock today".
+    cadence: 10
+
+    # Capture all trajectories in the batch (per Phase-0 amendment).
+    # Set false to restore the schema's original first-32-only behaviour.
+    capture_all: true
+
+    # Optional: Sokoban env seed stored in meta for reproducibility cross-ref.
+    # Should match es_manager.train.env_groups[*].seed when set.
+    sokoban_env_seed: null
+
+    # Optional: stash a wandb run id alongside captures so the offline probe
+    # can correlate. Leave null if not using wandb.
+    wandb_run_id: null

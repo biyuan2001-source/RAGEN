@@ -26,6 +26,8 @@ from verl.trainer.config import AlgoConfig
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from ragen.trainer.core_algos import compute_grpo_outcome_advantage
+from ragen.tools.capture_rollouts import TrajectoryCapture, TrajectoryCaptureConfig
+from typing import Optional, Dict
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_throughout_metrics,
@@ -260,6 +262,22 @@ class RayAgentTrainer(VerlRayPPOTrainer):
         self.gradient_analysis_proxy = None
         self.gradient_analysis_rollout_filter = None
         self.gradient_analysis_config = None
+
+        # +++ TSR smoke: trajectory capture (cadence-gated, read-only) +++
+        self.trajectory_capture: Optional[TrajectoryCapture] = None
+        tc_cfg = config.trainer.get("trajectory_capture", None)
+        if tc_cfg is not None and tc_cfg.get("enabled", False):
+            self.trajectory_capture = TrajectoryCapture(TrajectoryCaptureConfig(
+                run_id=tc_cfg.get("run_id", config.trainer.experiment_name),
+                output_dir=tc_cfg.get("output_dir", config.trainer.default_local_dir),
+                tokenizer=tokenizer,
+                actor_state_dict_fn=self._capture_actor_fingerprint_source,
+                cadence=tc_cfg.get("cadence", 10),
+                capture_all=tc_cfg.get("capture_all", True),
+                sokoban_env_seed=tc_cfg.get("sokoban_env_seed", None),
+                wandb_run_id=tc_cfg.get("wandb_run_id", None),
+            ))
+        # +++ end +++
 
     def _early_stop_metric_key(self) -> str:
         stop_type = self.early_stop_type if self.early_stop_type else "unknown"
@@ -909,6 +927,24 @@ class RayAgentTrainer(VerlRayPPOTrainer):
         return analysis_batch, analysis_rollout_filter
 
 
+    def _capture_actor_fingerprint_source(self) -> Dict[str, "torch.Tensor"]:
+        """Phase-1 stub for TrajectoryCapture's actor_state_dict_fn.
+
+        Returns a tiny pseudo-state-dict whose fingerprint changes when the
+        most recent checkpoint changes. Replace with a proper FSDP-summon
+        actor-weight gather in Phase 2; see fingerprint_followup.md.
+        """
+        ckpt_dir = self.config.trainer.default_local_dir
+        try:
+            entries = sorted(os.listdir(ckpt_dir))
+            last_ckpt = entries[-1] if entries else "none"
+            mtime = os.path.getmtime(os.path.join(ckpt_dir, last_ckpt)) if entries else 0.0
+        except (FileNotFoundError, OSError):
+            last_ckpt, mtime = "none", 0.0
+        marker = f"step={self.global_steps}|ckpt={last_ckpt}|mtime={mtime:.3f}"
+        return {"_capture_marker": torch.tensor(list(marker.encode("utf-8")), dtype=torch.uint8)}
+
+
     def _save_checkpoint(self):
         """ 
         Different from VerlRayPPOTrainer, we have no dataloader so we won"t save it. Other logic is the same.
@@ -1309,6 +1345,11 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                     metrics.update(old_log_prob_metrics)
                     old_log_prob.batch.pop("entropys")
                     batch = batch.union(old_log_prob)
+
+                    # +++ TSR smoke: trajectory capture +++
+                    if self.trajectory_capture is not None:
+                        self.trajectory_capture.maybe_capture(batch, self.global_steps)
+                    # +++ end +++
 
                     if "rollout_log_probs" in batch.batch.keys():
                         # TODO: we may want to add diff of probs too.

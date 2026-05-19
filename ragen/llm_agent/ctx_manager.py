@@ -1376,19 +1376,20 @@ class ContextManager:
                     env_outputs, include_collapse_data=include_collapse_data
                 )
 
-            # Save history and metrics only during evaluation (not training)
-            if self.mode == "val":
-                if result.non_tensor_batch is None:
-                    result.non_tensor_batch = {}
+            # TSR smoke: attach history+metrics in both train and val modes so
+            # tools.capture_rollouts.TrajectoryCapture can populate per-turn fields.
+            # Originally val-only for memory reasons; smoke-scale overhead is negligible.
+            if result.non_tensor_batch is None:
+                result.non_tensor_batch = {}
 
-                result.non_tensor_batch["history"] = np.array(
-                    [env_output.get("history", []) for env_output in env_outputs],
-                    dtype=object
-                )
-                result.non_tensor_batch["metrics"] = np.array(
-                    [env_output.get("metrics", {}) for env_output in env_outputs],
-                    dtype=object
-                )
+            result.non_tensor_batch["history"] = np.array(
+                [env_output.get("history", []) for env_output in env_outputs],
+                dtype=object
+            )
+            result.non_tensor_batch["metrics"] = np.array(
+                [env_output.get("metrics", {}) for env_output in env_outputs],
+                dtype=object
+            )
 
             return result
         else:
