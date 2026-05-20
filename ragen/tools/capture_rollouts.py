@@ -90,16 +90,15 @@ class TrajectoryCapture:
         #Tokenize marker text for matching from trajectory text
         self.tokenizer = cfg.tokenizer
 
-        # Markers are pre-tokenised once. A marker like "<think>" may encode
-        # to >1 token id depending on the tokenizer's pre-processing; we store
-        # the full id tuple and match via sliding subseq, not single-id ==.
+        # <|im_end|> is a single special token so subseq-match in token space
+        # is correct for it. The <think>/<answer> tags are NOT special tokens
+        # on Qwen2.5 — they BPE-merge with neighbours when packed without
+        # whitespace (e.g. ``Up</think><answer>[`` collapses ``>`` + ``<``
+        # into a single ``><`` token). Isolated-tokenisation of the tag
+        # would not match what appears in the rollout, so we match those
+        # in character space inside `_inner_span` instead.
         self._marker_ids: Dict[str, Tuple[int, ...]] = {
-            "im_start": self._encode("<|im_start|>"),
-            "im_end":   self._encode("<|im_end|>"),
-            "think_o":  self._encode("<think>"),
-            "think_c":  self._encode("</think>"),
-            "ans_o":    self._encode("<answer>"),
-            "ans_c":    self._encode("</answer>"),
+            "im_end": self._encode("<|im_end|>"),
         }
         # Role disambiguation: "<|im_start|>assistant" vs "<|im_start|>user".
         # The bare <|im_start|> token does not tell us which role opens the
@@ -295,12 +294,10 @@ class TrajectoryCapture:
             if t < n_assist:
                 a_start, a_end = assistant_blocks[t]
                 reasoning_range = self._inner_span(
-                    ids, a_start, a_end,
-                    self._marker_ids["think_o"], self._marker_ids["think_c"],
+                    ids, a_start, a_end, "<think>", "</think>",
                 )
                 action_range = self._inner_span(
-                    ids, a_start, a_end,
-                    self._marker_ids["ans_o"], self._marker_ids["ans_c"],
+                    ids, a_start, a_end, "<answer>", "</answer>",
                 )
                 parse_ok = reasoning_range is not None and action_range is not None
             else:
@@ -398,20 +395,17 @@ class TrajectoryCapture:
         ids: List[int],
         lo: int,
         hi: int,
-        open_marker: Tuple[int, ...],
-        close_marker: Tuple[int, ...],
+        open_tag: str,
+        close_tag: str,
     ) -> Optional[Tuple[int, int]]:
-        """Half-open content range strictly between open_marker and
-        close_marker, both required to lie within ``[lo, hi)``. Returns None
-        if either marker is missing, out of order, or escapes the bounds."""
-        a = self._find_subseq(ids, open_marker, lo)
-        if a < 0 or a + len(open_marker) > hi:
-            return None
-        content_start = a + len(open_marker)
-        b = self._find_subseq(ids, close_marker, content_start)
-        if b < 0 or b > hi:
-            return None
-        return (content_start, b)
+        """Half-open content range strictly between ``open_tag`` and
+        ``close_tag`` within the assistant block ``[lo, hi)``. Thin wrapper
+        over the module-level :func:`find_inner_span_charspace` so offline
+        scripts (backfill, tools/dkl_offline.py) can call the same matcher
+        without instantiating a TrajectoryCapture."""
+        return find_inner_span_charspace(
+            self.tokenizer, ids, lo, hi, open_tag, close_tag,
+        )
 
     # --- cheap-fingerprint actor hash ----------------------------------
 
@@ -454,6 +448,63 @@ class TrajectoryCapture:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def find_inner_span_charspace(
+    tokenizer: Any,
+    ids: Sequence[int],
+    lo: int,
+    hi: int,
+    open_tag: str,
+    close_tag: str,
+) -> Optional[Tuple[int, int]]:
+    """Half-open token range of the content between ``open_tag`` and
+    ``close_tag`` inside ``ids[lo:hi]``. Returns None if either tag is
+    missing, out of order, or yields an empty range.
+
+    Match in character space, not token space: Qwen2.5 BPE merges tag
+    boundaries with adjacent text when packed without whitespace (e.g.
+    ``Up</think><answer>[`` collapses ``>`` + ``<`` into one token
+    ``><``), so isolated-tokenisation of each tag does not match what
+    actually appears in the rollout. Decode the block token-by-token,
+    record which token produced each character, find tags via
+    ``str.find()``, then map char positions back to token indices.
+
+    Boundary handling: when a tag boundary falls mid-token (common for
+    BPE-merged action boundaries on Qwen2.5), the straddling token is
+    included in the content range (rounded outward). Reproducible; may
+    include up to one BPE-merged token of markup at each end of the
+    action span (e.g. ``>[`` at the start, ``]</`` at the end). The Δ_KL
+    probe treats those as ordinary action tokens — the math is unaffected
+    by ≤2 extra-token markup tail.
+
+    Exposed at module scope so offline scripts (backfill, dkl_offline)
+    can use the same matcher without instantiating a TrajectoryCapture.
+    """
+    block_ids = ids[lo:hi]
+    text_parts: List[str] = []
+    char_to_tok: List[int] = []
+    for i, tid in enumerate(block_ids):
+        chunk = tokenizer.decode([tid])
+        text_parts.append(chunk)
+        char_to_tok.extend([i] * len(chunk))
+    text = "".join(text_parts)
+
+    open_pos = text.find(open_tag)
+    if open_pos < 0:
+        return None
+    content_start_char = open_pos + len(open_tag)
+    close_pos = text.find(close_tag, content_start_char)
+    if close_pos < 0 or close_pos == content_start_char:
+        return None
+    if content_start_char >= len(char_to_tok):
+        return None
+
+    start_tok_local = char_to_tok[content_start_char]
+    end_tok_local = char_to_tok[close_pos - 1] + 1
+    if start_tok_local >= end_tok_local:
+        return None
+    return (lo + start_tok_local, lo + end_tok_local)
 
 
 def _json_safe(obj: Any) -> Any:
