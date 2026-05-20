@@ -40,3 +40,32 @@ trainer:
     # Optional: stash a wandb run id alongside captures so the offline probe
     # can correlate. Leave null if not using wandb.
     wandb_run_id: null
+
+  dkl_probe:
+    # Online Δ_KL probe — Phase 3 lift of dkl_offline into the trainer
+    # (Sokoban_test/plan_smoke_4090.md §Phase 3). Requires trajectory_capture
+    # to be enabled (probe reuses its turn demarcator).
+    enabled: true
+
+    # Compute every N steps. 25 matches plan §"Locked run config" probe
+    # cadence. Falsy / non-positive disables the probe entirely. The probe
+    # also always fires once at step 1 to confirm wiring (then back to the
+    # cadence), mirroring RAGEN's CollapseDetector.should_compute.
+    compute_freq: 25
+
+    # Mask modes computed per probe step. ["pad"] is the primary signal
+    # per dkl_metric.md. Add "random" to log the sanity-2 mask alongside
+    # pad (~2x forward cost). Self mode is offline-only.
+    mask_modes: ["pad"]
+
+    # Cap on eligible turns scored per probe step. Sampled uniformly
+    # without replacement when total > cap. Keeps probe wallclock O(1)
+    # in batch size.
+    num_samples: 64
+
+    # Seed for random-mask construction + the sampling permutation.
+    # CPU-pinned generator → reproducible across machines.
+    random_seed: 0
+
+    # EMA decay for the "mean_ema" scalar; 0.9 matches CollapseDetector.
+    ema_decay: 0.9

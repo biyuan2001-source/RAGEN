@@ -27,6 +27,7 @@ from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
 from ragen.trainer.core_algos import compute_grpo_outcome_advantage
 from ragen.tools.capture_rollouts import TrajectoryCapture, TrajectoryCaptureConfig
+from ragen.tools.dkl_probe import DklProbe, DklProbeConfig
 from typing import Optional, Dict
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
@@ -276,6 +277,30 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                 capture_all=tc_cfg.get("capture_all", True),
                 sokoban_env_seed=tc_cfg.get("sokoban_env_seed", None),
                 wandb_run_id=tc_cfg.get("wandb_run_id", None),
+            ))
+        # +++ end +++
+
+        # +++ TSR smoke: Δ_KL online probe (cadence-gated, read-only) +++
+        # Requires trajectory_capture to be enabled — reuses its matcher
+        # so ranges scored online match the ranges captured to JSONL.
+        self.dkl_probe: Optional[DklProbe] = None
+        dp_cfg = config.trainer.get("dkl_probe", None)
+        if dp_cfg is not None and dp_cfg.get("enabled", False):
+            if self.trajectory_capture is None:
+                raise ValueError(
+                    "trainer.dkl_probe.enabled=true requires "
+                    "trainer.trajectory_capture.enabled=true (the probe "
+                    "reuses the capture's turn demarcator)."
+                )
+            mask_modes_cfg = dp_cfg.get("mask_modes", ["pad"])
+            self.dkl_probe = DklProbe(DklProbeConfig(
+                tokenizer=tokenizer,
+                trajectory_capture=self.trajectory_capture,
+                compute_freq=int(dp_cfg.get("compute_freq", 25)),
+                mask_modes=tuple(mask_modes_cfg),
+                num_samples=int(dp_cfg.get("num_samples", 64)),
+                random_seed=int(dp_cfg.get("random_seed", 0)),
+                ema_decay=float(dp_cfg.get("ema_decay", 0.9)),
             ))
         # +++ end +++
 
@@ -1349,6 +1374,16 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                     # +++ TSR smoke: trajectory capture +++
                     if self.trajectory_capture is not None:
                         self.trajectory_capture.maybe_capture(batch, self.global_steps)
+                    # +++ end +++
+
+                    # +++ TSR smoke: Δ_KL online probe +++
+                    if self.dkl_probe is not None:
+                        dkl_metrics = self.dkl_probe.compute_metrics(
+                            batch=batch,
+                            actor_compute_logits_fn=self.actor_rollout_wg.compute_logits_at_positions,
+                            global_step=self.global_steps,
+                        )
+                        metrics.update(dkl_metrics)
                     # +++ end +++
 
                     if "rollout_log_probs" in batch.batch.keys():
