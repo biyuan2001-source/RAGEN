@@ -223,13 +223,12 @@ class DklProbe:
         )
 
         # RPC: returns DataProto with batch["extra_logits"] of shape
-        # (2N, K_max, V), fp32, on CPU per the new wrapper.
+        # (2N, K_max, V) in the actor's native dtype (bf16 under autocast)
+        # on CPU. Upcast to fp32 here per dkl_metric.md §4 before any
+        # softmax/KL math.
         out = actor_compute_logits_fn(probe_data)
-        extra_logits = out.batch["extra_logits"]   # (2N, K_max, V)
-
-        # Reduce in fp32 on CPU (cheap; (2N, K_max, V) at K_max≈8, V≈152K,
-        # N=64 is ~620 MB — fine on host RAM).
-        assert extra_logits.dtype == torch.float32, "expected fp32 from RPC"
+        extra_logits = out.batch["extra_logits"]   # (2N, K_max, V), bf16 or fp32
+        extra_logits = extra_logits.float()
         twoN, K_max, V = extra_logits.shape
         assert twoN == 2 * N, f"expected 2N rows, got {twoN}"
 

@@ -62,13 +62,26 @@ class DataParallelPPOActor(BasePPOActor):
             else verl_F.entropy_from_logits
         )
 
-    def _forward_micro_batch(self, micro_batch, temperature, calculate_entropy=False) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _forward_micro_batch(
+        self, micro_batch, temperature, calculate_entropy=False,
+        extra_logit_positions: torch.Tensor = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Returns:
             entropy: # (bs, response_len)
             log_probs: # (bs, response_len)
+
+        TSR smoke diagnostic extension: when extra_logit_positions is
+        a (B, K) long tensor of absolute positions in the (B, T) padded
+        input_ids space, also returns extra_logits: (B, K, V) fp32.
+        Used by ragen/tools/dkl_probe.py. Default-None path is bitwise
+        identical to upstream. See verl/workers/actor/dp_actor.py for
+        the matching edit on verl's parallel copy (this fork of RAGEN
+        ships its own dp_actor.py; the edit must live in both).
         """
         response_length = micro_batch["responses"].size(-1)
+        # Default safety net: every branch below conditionally reassigns.
+        extra_logits = None
         multi_modal_inputs = {}
         if "multi_modal_inputs" in micro_batch:
             for key in micro_batch["multi_modal_inputs"][0].keys():
@@ -125,6 +138,43 @@ class DataParallelPPOActor(BasePPOActor):
                 if calculate_entropy:
                     entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
 
+                # +++ TSR smoke: extra_logit_positions (rmpad branch) +++
+                # Slice logits at caller-specified absolute positions BEFORE the
+                # ulysses-sp gather so we never materialize the full (total_nnz, V)
+                # gathered tensor. logits_rmpad is already temperature-scaled.
+                if extra_logit_positions is not None:
+                    if self.use_ulysses_sp:
+                        raise NotImplementedError(
+                            "extra_logit_positions under "
+                            "ulysses_sequence_parallel_size > 1 is not yet "
+                            "supported. Implementation sketch: each rank "
+                            "slices logits_rmpad at its locally-owned "
+                            "positions, then all-reduces a zero-padded "
+                            "(B*K, V) buffer across the sp group."
+                        )
+                    B, K = extra_logit_positions.shape
+                    V = logits_rmpad.size(-1)
+                    device = logits_rmpad.device
+                    # Invert `indices` (output of unpad_input): for each flat
+                    # position in (B*T,) padded space, record where it landed
+                    # in (total_nnz,) rmpad space. -1 marks padded positions.
+                    inv = torch.full((batch_size * seqlen,), -1,
+                                     dtype=torch.long, device=device)
+                    inv[indices] = torch.arange(indices.size(0), device=device)
+                    row_off = (torch.arange(B, device=device) * seqlen).unsqueeze(-1)
+                    flat_abs = (extra_logit_positions.to(device) + row_off).reshape(-1)
+                    flat_rmpad = inv[flat_abs]
+                    assert (flat_rmpad >= 0).all(), (
+                        "extra_logit_positions points at a padded token; "
+                        "check (B,K) indices fall in attention_mask==1 regions"
+                    )
+                    # Keep model dtype (typically bf16 under autocast) across
+                    # the Ray wire to halve RAM cost; trainer-side probe
+                    # upcasts to fp32 before log_softmax (dkl_metric.md §4).
+                    extra_logits = logits_rmpad.index_select(0, flat_rmpad)
+                    extra_logits = extra_logits.view(B, K, V)
+                # +++ end +++
+
                 # gather log_prob if sp > 1
                 if self.use_ulysses_sp:
                     # gather and unpad for the ulysses sp
@@ -151,11 +201,26 @@ class DataParallelPPOActor(BasePPOActor):
                 )  # prevent model thinks we are generating
                 logits = output.logits
                 logits.div_(temperature)
+
+                # +++ TSR smoke: extra_logit_positions (non-rmpad branch) +++
+                if extra_logit_positions is not None:
+                    B, K = extra_logit_positions.shape
+                    batch_idx = (
+                        torch.arange(B, device=logits.device)
+                        .unsqueeze(-1).expand(B, K)
+                    )
+                    # Keep model dtype (bf16 under autocast); trainer-side
+                    # probe upcasts to fp32 for KL math.
+                    extra_logits = logits[batch_idx, extra_logit_positions.to(logits.device), :]
+                # +++ end +++
+
                 logits = logits[:, -response_length - 1 : -1, :]  # (bsz, response_length, vocab_size)
                 log_probs = logprobs_from_logits(logits, micro_batch["responses"])
                 if calculate_entropy:
                     entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
 
+            if extra_logit_positions is not None:
+                return entropy, log_probs, extra_logits
             return entropy, log_probs
 
     def _optimizer_step(self, skip_step=False):
@@ -177,7 +242,10 @@ class DataParallelPPOActor(BasePPOActor):
         return grad_norm
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
-    def compute_log_prob(self, data: DataProto, calculate_entropy=False, no_lora=False) -> torch.Tensor:
+    def compute_log_prob(
+        self, data: DataProto, calculate_entropy=False, no_lora=False,
+        extra_logit_positions: torch.Tensor = None,
+    ) -> torch.Tensor:
         """Compute the log probability of the responses given input_ids, attention_mask and position_ids
 
         Args:
@@ -192,8 +260,14 @@ class DataParallelPPOActor(BasePPOActor):
 
                 ``responses``:  tensor of shape [batch_size, response_length]. torch.int64.
 
+            extra_logit_positions: optional (B, K) long tensor of absolute
+                positions in (B, T) padded input_ids space. When supplied,
+                also returns the full vocab logits at those positions as
+                a (B, K, V) fp32 tensor. Used by ragen/tools/dkl_probe.py.
+
         Returns:
-            torch.Tensor: the log_prob tensor
+            (log_probs, entropys) when extra_logit_positions is None.
+            (log_probs, entropys, extra_logits) when it is supplied.
         """
         # set to eval
         self.actor_module.eval()
@@ -203,6 +277,15 @@ class DataParallelPPOActor(BasePPOActor):
         use_dynamic_bsz = data.meta_info["use_dynamic_bsz"]
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+
+        # +++ TSR smoke: inject extra_logit_positions into the batch so
+        # split / rearrange_micro_batches reorders it consistently with
+        # the other per-row tensors. Pulled back out per micro-batch. +++
+        want_extra_logits = extra_logit_positions is not None
+        if want_extra_logits:
+            data.batch["_extra_logit_positions"] = extra_logit_positions
+            select_keys = select_keys + ["_extra_logit_positions"]
+
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -226,13 +309,36 @@ class DataParallelPPOActor(BasePPOActor):
 
         log_probs_lst = []
         entropy_lst = []
+        extra_logits_lst = []
         for micro_batch in micro_batches:
             if isinstance(micro_batch, DataProto):
                 micro_batch = {**micro_batch.batch.to(get_device_id()), **micro_batch.non_tensor_batch}
             else:
                 micro_batch = micro_batch.to(get_device_id())
+            # Pop extra positions out of the dict-like micro_batch so it
+            # doesn't get passed as a keyword to the model forward via
+            # multi_modal_inputs expansion (the dict is treated as kwargs
+            # via **multi_modal_inputs in some paths).
+            mb_extra_positions = None
+            if want_extra_logits:
+                mb_extra_positions = micro_batch["_extra_logit_positions"]
+                if isinstance(micro_batch, dict):
+                    micro_batch = {k: v for k, v in micro_batch.items() if k != "_extra_logit_positions"}
+                else:
+                    # TensorDict: rebuild without the key
+                    keys = [k for k in micro_batch.keys() if k != "_extra_logit_positions"]
+                    micro_batch = micro_batch.select(*keys)
             with torch.no_grad():
-                entropy, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature, calculate_entropy=calculate_entropy)
+                fwd_out = self._forward_micro_batch(
+                    micro_batch, temperature=temperature,
+                    calculate_entropy=calculate_entropy,
+                    extra_logit_positions=mb_extra_positions,
+                )
+                if mb_extra_positions is not None:
+                    entropy, log_probs, extra_logits = fwd_out
+                    extra_logits_lst.append(extra_logits)
+                else:
+                    entropy, log_probs = fwd_out
             log_probs_lst.append(log_probs)
             if calculate_entropy:
                 entropy_lst.append(entropy)
@@ -244,17 +350,26 @@ class DataParallelPPOActor(BasePPOActor):
             with FSDP.summon_full_params(self.actor_module):
                 self.actor_module.unmerge_adapter()
             print(f"[INFO] Unmerged adapter actor")
-        
+
 
         entropys = None
         if calculate_entropy:
             entropys = torch.concat(entropy_lst, dim=0)
+
+        extra_logits_out = None
+        if want_extra_logits:
+            extra_logits_out = torch.concat(extra_logits_lst, dim=0)
+
         if use_dynamic_bsz:
             indices = list(itertools.chain.from_iterable(indices))
             assert len(indices) == log_probs.size(0), f"{len(indices)} vs. {log_probs.size()}"
             revert_indices = torch.tensor(get_reverse_idx(indices), dtype=torch.long)
             log_probs = log_probs[revert_indices]
+            if want_extra_logits:
+                extra_logits_out = extra_logits_out[revert_indices]
 
+        if want_extra_logits:
+            return log_probs, entropys, extra_logits_out
         return log_probs, entropys
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
