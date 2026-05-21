@@ -118,6 +118,7 @@ tests/e2e/toy_examples/deepspeed/synchronous/output.txt
 
 
 log/
+tensorboard_log/
 *.result
 
 # Search data (large files)
