@@ -45,16 +45,25 @@ implemented." See Setonix-first-run checklist in plan §Phase 3.
 
 from __future__ import annotations
 
+import gc
 import json
+import os
 import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+import psutil
 import torch
 import torch.nn.functional as F
 from verl import DataProto
+
+
+def _rss_gb() -> float:
+    """Process RSS in GB. Cheap (one syscall); used to attribute per-firing
+    host-RAM peaks to specific probe stages — see plan_smoke_4090.md §4.2."""
+    return psutil.Process(os.getpid()).memory_info().rss / 1e9
 
 
 # --- Defaults --------------------------------------------------------------
@@ -192,6 +201,8 @@ class DklProbe:
         global_step: int,
     ) -> Dict[str, float]:
         t0 = time.perf_counter()
+        rss_entry = _rss_gb()
+        print(f"[DklProbe] step {global_step} ENTER rss={rss_entry:.2f}GB", flush=True)
 
         turns = self._collect_eligible_turns(batch)
         n_eligible_total = len(turns)
@@ -240,11 +251,18 @@ class DklProbe:
         mode_dkl_vals: Dict[str, List[float]] = {}
 
         for mask_mode in self.cfg.mask_modes:
+            rss_pre = _rss_gb()
             mode_metrics, dkl_vals = self._score_mask_mode(
                 turns, input_ids, mask_mode, actor_compute_logits_fn,
             )
             metrics.update(mode_metrics)
             mode_dkl_vals[mask_mode] = dkl_vals
+            rss_post = _rss_gb()
+            print(
+                f"[DklProbe] step {global_step} mode={mask_mode} "
+                f"rss {rss_pre:.2f}->{rss_post:.2f}GB (Δ={rss_post-rss_pre:+.2f})",
+                flush=True,
+            )
 
         if self.cfg.dump_per_turn:
             try:
@@ -255,7 +273,25 @@ class DklProbe:
                 print(f"[DklProbe] per-turn dump failed at step {global_step}: {exc}")
                 traceback.print_exc()
 
+        # Explicit cleanup: drop the largest per-firing references and prompt
+        # Python+CUDA to release. _score_mask_mode locals are out of scope at
+        # this point; mode_dkl_vals holds only python floats (small) but the
+        # del+collect is cheap insurance against ref-cycle delays.
+        del mode_dkl_vals
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        rss_exit = _rss_gb()
+        print(
+            f"[DklProbe] step {global_step} EXIT  rss={rss_exit:.2f}GB "
+            f"(Δentry={rss_exit-rss_entry:+.2f})",
+            flush=True,
+        )
+
         metrics["timing_s/dkl_probe_step"] = time.perf_counter() - t0
+        metrics["dkl/_rss_gb"] = rss_exit
+        metrics["dkl/_rss_gb_delta_firing"] = rss_exit - rss_entry
         return metrics
 
     def _score_mask_mode(
