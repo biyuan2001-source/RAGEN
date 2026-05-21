@@ -252,9 +252,23 @@ class RayAgentTrainer(VerlRayPPOTrainer):
         self.generations_logger = GenerationsLogger()
         
         # Early stopping state
-        self.first_10_steps_variances = []
+        #
+        # +++ TSR smoke: reward-variance early-stop is RAGEN-specific (not in
+        # verl base or GRPO). Three knobs exposed so smoke runs can extend or
+        # disable it without forking the file:
+        #   trainer.early_stop.reward_variance_baseline_steps  (default 10)
+        #   trainer.early_stop.reward_variance_window          (default 10)
+        #   trainer.early_stop.reward_variance_disable         (default False)
+        # Other early-stop types (empty_filtered_steps, low_validation_success)
+        # are untouched. +++
+        es_cfg = config.trainer.get("early_stop", {}) if hasattr(config, "trainer") else {}
+        self._es_rv_baseline_steps = int(es_cfg.get("reward_variance_baseline_steps", 10))
+        self._es_rv_window = int(es_cfg.get("reward_variance_window", 10))
+        self._es_rv_disable = bool(es_cfg.get("reward_variance_disable", False))
+
+        self.first_10_steps_variances = []  # name kept for diff hygiene; actual length = _es_rv_baseline_steps
         self.base_variance = None
-        self.consecutive_variances = collections.deque(maxlen=10)
+        self.consecutive_variances = collections.deque(maxlen=self._es_rv_window)
         self.consecutive_empty_filtered_steps = 0
         self.consecutive_low_success = collections.defaultdict(int)
         self.early_stopped = False
@@ -301,6 +315,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                 num_samples=int(dp_cfg.get("num_samples", 64)),
                 random_seed=int(dp_cfg.get("random_seed", 0)),
                 ema_decay=float(dp_cfg.get("ema_decay", 0.9)),
+                dump_per_turn=bool(dp_cfg.get("dump_per_turn", False)),
             ))
         # +++ end +++
 
@@ -1270,28 +1285,31 @@ class RayAgentTrainer(VerlRayPPOTrainer):
 
                 # Record successful step variance for base variance calculation
                 # and run step-level reward-variance early stopping.
-                if "rollout/in_group_reward_std" in metrics and len(self.first_10_steps_variances) < 10:
+                # +++ TSR smoke: window length and disable knobs (see __init__). +++
+                if self._es_rv_disable:
+                    pass  # disabled — variance is still logged to TB via metrics, just no early-stop firing
+                elif "rollout/in_group_reward_std" in metrics and len(self.first_10_steps_variances) < self._es_rv_baseline_steps:
                     current_var = metrics["rollout/in_group_reward_std"]
                     if isinstance(current_var, torch.Tensor):
                         current_var = current_var.item()
                     self.first_10_steps_variances.append(current_var)
-                    if len(self.first_10_steps_variances) == 10:
-                        self.base_variance = sum(self.first_10_steps_variances) / 10
+                    if len(self.first_10_steps_variances) == self._es_rv_baseline_steps:
+                        self.base_variance = sum(self.first_10_steps_variances) / self._es_rv_baseline_steps
                         # Start counting collapse window only after baseline is ready.
                         self.consecutive_variances.clear()
-                        print(f"\n[Early Stopping] Base variance calculated from first 10 steps: {self.base_variance:.6f}")
+                        print(f"\n[Early Stopping] Base variance calculated from first {self._es_rv_baseline_steps} steps: {self.base_variance:.6f}")
                 elif "rollout/in_group_reward_std" in metrics and self.base_variance is not None:
                     current_var = metrics["rollout/in_group_reward_std"]
                     if isinstance(current_var, torch.Tensor):
                         current_var = current_var.item()
                     self.consecutive_variances.append(current_var)
 
-                    if len(self.consecutive_variances) == 10:
+                    if len(self.consecutive_variances) == self._es_rv_window:
                         threshold = 0.1 * self.base_variance
                         if all(v < threshold for v in self.consecutive_variances):
                             print(f"\n[Early Stopping] Reward variance collapsed!")
-                            print(f"Base variance (mean of first 10 successful steps): {self.base_variance:.6f}")
-                            print(f"Recent step variances: {[f'{v:.6f}' for v in self.consecutive_variances]}")
+                            print(f"Base variance (mean of first {self._es_rv_baseline_steps} successful steps): {self.base_variance:.6f}")
+                            print(f"Recent step variances ({self._es_rv_window}-window): {[f'{v:.6f}' for v in self.consecutive_variances]}")
                             self.early_stopped = True
                             self.early_stop_type = "reward_variance_collapse"
 
