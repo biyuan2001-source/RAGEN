@@ -316,6 +316,7 @@ class RayAgentTrainer(VerlRayPPOTrainer):
                 random_seed=int(dp_cfg.get("random_seed", 0)),
                 ema_decay=float(dp_cfg.get("ema_decay", 0.9)),
                 dump_per_turn=bool(dp_cfg.get("dump_per_turn", False)),
+                sample_by=str(dp_cfg.get("sample_by", "turn")),
             ))
         # +++ end +++
 
