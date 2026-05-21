@@ -45,6 +45,7 @@ implemented." See Setonix-first-run checklist in plan §Phase 3.
 
 from __future__ import annotations
 
+import json
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -65,6 +66,7 @@ DEFAULT_RANDOM_SEED = 0
 DEFAULT_EMA_DECAY = 0.9
 
 VALID_MASK_MODES = ("pad", "random")
+VALID_SAMPLE_BY = ("turn", "trajectory")
 
 
 # --- Config ---------------------------------------------------------------
@@ -88,6 +90,23 @@ class DklProbeConfig:
     num_samples: int = DEFAULT_NUM_SAMPLES
     random_seed: int = DEFAULT_RANDOM_SEED
     ema_decay: float = DEFAULT_EMA_DECAY
+    # When true, write one JSONL file per (training_step, mask_mode) to
+    # the capture's output directory: step_<NNNNNN>.online_dkl_<mode>.jsonl.
+    # Each line is one trajectory with its scored turns, joinable to the
+    # capture's step_<NNNNNN>.jsonl on (env_id, turn_idx). Schema mirrors
+    # tools/dkl_offline.py output for downstream reuse.
+    dump_per_turn: bool = False
+    # How to subsample when more than ``num_samples`` units exist.
+    #   "turn"       — sample num_samples individual turns uniformly (legacy).
+    #                  A trajectory may contribute 0, 1, ... of its turns.
+    #   "trajectory" — sample num_samples trajectories uniformly, then
+    #                  score ALL eligible turns of those trajectories. Lets
+    #                  downstream analysis trace Δ_KL across the turns of
+    #                  a single trajectory. Probe-forward cost scales with
+    #                  num_samples × mean_eligible_turns_per_trajectory;
+    #                  in trajectory mode you typically want num_samples
+    #                  small (e.g. 16) to keep cost comparable to turn mode.
+    sample_by: str = "turn"
 
 
 # --- Probe ----------------------------------------------------------------
@@ -113,6 +132,10 @@ class DklProbe:
                 )
         if not cfg.mask_modes:
             raise ValueError("dkl_probe.mask_modes must be non-empty")
+        if cfg.sample_by not in VALID_SAMPLE_BY:
+            raise ValueError(
+                f"unknown sample_by={cfg.sample_by!r}; choose from {VALID_SAMPLE_BY}"
+            )
 
         self.cfg = cfg
         self.tokenizer = cfg.tokenizer
@@ -175,12 +198,32 @@ class DklProbe:
         if not turns:
             return {"dkl/n_eligible": 0, "dkl/n_scored": 0}
 
-        # Sample if more than num_samples eligible turns.
-        if self.cfg.num_samples is not None and len(turns) > self.cfg.num_samples:
-            idx = torch.randperm(
-                len(turns), generator=self._rng,
-            )[: self.cfg.num_samples].tolist()
-            turns = [turns[i] for i in idx]
+        # Sample. Mode = "turn": uniform over individual turns (legacy).
+        # Mode = "trajectory": uniform over trajectories (=row_index), then
+        # take ALL eligible turns of selected trajectories.
+        if self.cfg.num_samples is not None:
+            if self.cfg.sample_by == "turn":
+                if len(turns) > self.cfg.num_samples:
+                    idx = torch.randperm(
+                        len(turns), generator=self._rng,
+                    )[: self.cfg.num_samples].tolist()
+                    turns = [turns[i] for i in idx]
+            elif self.cfg.sample_by == "trajectory":
+                # Group by row_index, sample row_indices, flatten back.
+                by_row: Dict[int, List[_TurnSpec]] = {}
+                for spec in turns:
+                    by_row.setdefault(spec.row_index, []).append(spec)
+                row_indices = list(by_row.keys())
+                if len(row_indices) > self.cfg.num_samples:
+                    perm = torch.randperm(
+                        len(row_indices), generator=self._rng,
+                    )[: self.cfg.num_samples].tolist()
+                    selected = [row_indices[i] for i in perm]
+                else:
+                    selected = row_indices
+                turns = [t for ri in selected for t in by_row[ri]]
+            else:  # defensive — __init__ already validated
+                raise ValueError(f"unknown sample_by={self.cfg.sample_by!r}")
 
         # Pre-pull tensors from the batch once. We need input_ids per
         # eligible row (NOT the full batch — there's no point packing
@@ -193,11 +236,24 @@ class DklProbe:
         metrics: Dict[str, float] = {"dkl/n_eligible": float(n_eligible_total),
                                      "dkl/n_scored": float(len(turns))}
 
+        # mode -> list[float], aligned 1:1 with `turns` after sampling.
+        mode_dkl_vals: Dict[str, List[float]] = {}
+
         for mask_mode in self.cfg.mask_modes:
-            mode_metrics = self._score_mask_mode(
+            mode_metrics, dkl_vals = self._score_mask_mode(
                 turns, input_ids, mask_mode, actor_compute_logits_fn,
             )
             metrics.update(mode_metrics)
+            mode_dkl_vals[mask_mode] = dkl_vals
+
+        if self.cfg.dump_per_turn:
+            try:
+                self._write_per_turn_dump(turns, mode_dkl_vals, global_step)
+            except Exception as exc:  # noqa: BLE001
+                # Per-turn dump failure must not abort training, and must not
+                # invalidate the aggregate scalars we already computed.
+                print(f"[DklProbe] per-turn dump failed at step {global_step}: {exc}")
+                traceback.print_exc()
 
         metrics["timing_s/dkl_probe_step"] = time.perf_counter() - t0
         return metrics
@@ -208,10 +264,10 @@ class DklProbe:
         input_ids_batch: torch.Tensor,
         mask_mode: str,
         actor_compute_logits_fn: Callable[[DataProto], DataProto],
-    ) -> Dict[str, float]:
+    ) -> Tuple[Dict[str, float], List[float]]:
         """For one mask mode, build the (2N, T_max) probe batch, RPC the
         actor, KL-reduce in fp32, return scalar metrics under
-        ``dkl/<mode>/*``.
+        ``dkl/<mode>/*`` plus the per-turn dkl values (aligned with `turns`).
         """
         N = len(turns)
         device = input_ids_batch.device
@@ -244,7 +300,7 @@ class DklProbe:
         # (pad is a valid token id), but be loud if it does.
         if not torch.isfinite(log_p2).all():
             print(f"[DklProbe] mode={mask_mode}: log_p2 has non-finite values")
-            return {f"dkl/{mask_mode}/error": 1.0}
+            return {f"dkl/{mask_mode}/error": 1.0}, []
 
         per_position_kl = (log_p1.exp() * (log_p1 - log_p2)).sum(dim=-1)  # (N, K_max)
 
@@ -255,7 +311,7 @@ class DklProbe:
         # Convert to a python list of floats for reduction.
         dkl_vals = per_turn_kl.detach().cpu().tolist()
 
-        return self._reduce(dkl_vals, mask_mode)
+        return self._reduce(dkl_vals, mask_mode), dkl_vals
 
     # --- batch construction ---------------------------------------------
 
@@ -390,6 +446,14 @@ class DklProbe:
         input_ids = batch.batch["input_ids"]
         B = input_ids.size(0)
 
+        # Same uid lookup as capture_rollouts.py — kept for back-compat in
+        # the dump's ``trajectory_id`` field. NOTE: this uid is per-group
+        # (shared across the 16 group-mates), so it is NOT a per-trajectory
+        # key. For per-trajectory joins, use env_id (below).
+        uids = ntb.get("uid", np.array([f"row_{i}" for i in range(B)], dtype=object))
+        env_ids = ntb.get("env_ids", np.array([None] * B, dtype=object))
+        group_ids = ntb.get("group_ids", np.array([None] * B, dtype=object))
+
         # Reuse the capture's matcher so ranges match the JSONL on disk
         # exactly. This is private API but the coupling is intentional
         # and documented in plan §Phase 3.
@@ -420,6 +484,8 @@ class DklProbe:
                     continue
                 if rr[1] > ar[0]:
                     continue
+                eid = env_ids[row_idx]
+                gid = group_ids[row_idx]
                 out.append(_TurnSpec(
                     row_index=row_idx,
                     turn_idx=t["turn_idx"],
@@ -427,6 +493,9 @@ class DklProbe:
                     reasoning_end=int(rr[1]),
                     action_start=int(ar[0]),
                     action_end=int(ar[1]),
+                    trajectory_id=str(uids[row_idx]),
+                    env_id=int(eid) if eid is not None else None,
+                    group_id=int(gid) if gid is not None else None,
                 ))
         return out
 
@@ -458,6 +527,73 @@ class DklProbe:
         else:
             self._ema_mean[key] = self.cfg.ema_decay * prev + (1 - self.cfg.ema_decay) * current
         return self._ema_mean[key]
+
+    # --- per-turn JSONL dump --------------------------------------------
+
+    def _write_per_turn_dump(
+        self,
+        turns: List["_TurnSpec"],
+        mode_dkl_vals: Dict[str, List[float]],
+        global_step: int,
+    ) -> None:
+        """Write one JSONL file per mask_mode at:
+            <output_dir>/runs/<run_id>/trajectories/step_<NNNNNN>.online_dkl_<mode>.jsonl
+
+        One line per trajectory (= per row_index), carrying the scored
+        turns sorted by turn_idx. Joinable to the capture's
+        step_<NNNNNN>.jsonl on env_id. Each record also stamps
+        trajectory_id (the per-group uid, kept for back-compat) and
+        group_id for group-level rollups.
+
+        We co-locate with the capture dir (via the capture's _ensure_out_dir)
+        so a single capture-step directory has the trajectory tensors, the
+        backfilled v1 ranges, and the live-policy per-turn dkl all together.
+        """
+        out_dir = self.trajectory_capture._ensure_out_dir()
+
+        n_unique_trajs = len({s.row_index for s in turns})
+
+        for mask_mode, dkl_vals in mode_dkl_vals.items():
+            if len(dkl_vals) != len(turns):
+                # _score_mask_mode returned [] on error; skip the dump for
+                # this mode but keep the others.
+                continue
+
+            # Group by row_index (= one record per trajectory).
+            by_row: Dict[int, Dict[str, Any]] = {}
+            for spec, dkl in zip(turns, dkl_vals):
+                rec = by_row.setdefault(spec.row_index, {
+                    "row_index": int(spec.row_index),
+                    "env_id": spec.env_id,
+                    "group_id": spec.group_id,
+                    "trajectory_id": spec.trajectory_id,
+                    "turns": [],
+                })
+                rec["turns"].append({
+                    "turn_idx": int(spec.turn_idx),
+                    "dkl": float(dkl),
+                    "n_action_positions": int(spec.action_end - spec.action_start),
+                })
+
+            out_file = out_dir / f"step_{global_step:06d}.online_dkl_{mask_mode}.jsonl"
+            with out_file.open("w", encoding="utf-8") as fh:
+                for _, rec in sorted(by_row.items()):
+                    rec["turns"].sort(key=lambda t: t["turn_idx"])
+                    line = {
+                        "row_index": rec["row_index"],
+                        "env_id": rec["env_id"],
+                        "group_id": rec["group_id"],
+                        "trajectory_id": rec["trajectory_id"],
+                        "training_step": int(global_step),
+                        "mask_mode": mask_mode,
+                        "scored_via": "online",   # vs "offline" in dkl_offline output
+                        "sample_by": self.cfg.sample_by,
+                        "n_turns_scored_in_batch": int(len(turns)),
+                        "n_trajectories_scored_in_batch": int(n_unique_trajs),
+                        "turns": rec["turns"],
+                    }
+                    fh.write(json.dumps(line, separators=(",", ":")))
+                    fh.write("\n")
 
     # --- tokenizer helpers ----------------------------------------------
 
@@ -494,3 +630,6 @@ class _TurnSpec:
     reasoning_end: int
     action_start: int
     action_end: int
+    trajectory_id: Optional[str] = None  # per-group uid (shared across the 16 group-mates)
+    env_id: Optional[int] = None         # canonical per-trajectory key (matches capture JSONL's env_id)
+    group_id: Optional[int] = None       # which group this trajectory belongs to
